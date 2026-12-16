@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import requests
 from pydantic import BaseModel
@@ -252,20 +254,27 @@ def _call_llm_provider_api(
             if (v is not None) and (k in filtered_keys)
         }
 
-    chat_payload = provider.adapter_class.chat_to_model(payload, provider.config)
-    if messages is None:
-        # eval_parameters were filtered out by the RequestPayload serialization;
-        # re-apply them. When messages is not None, they're already in the payload.
-        chat_payload.update(eval_parameters)
-
     if normalize_provider_name(provider_name) == Provider.BEDROCK:
         if proxy_url or extra_headers:
             _logger.warning(
                 "Proxy URL and extra headers are not supported for Bedrock LLMs. "
                 "Ignoring the provided proxy URL and extra headers.",
             )
-        response = provider._request(chat_payload)
+        # Bedrock judges and scorers go through the Converse API, which takes one
+        # message format for every Bedrock chat model (Amazon Nova, Meta Llama,
+        # Mistral, OpenAI gpt-oss, Anthropic Claude, ...). The InvokeModel adapters
+        # only cover a few model families, so other families cannot be judges.
+        # This is scoped to the judge/scorer path; gateway chat already uses
+        # Converse and is unchanged.
+        if messages is None and eval_parameters:
+            payload = payload | eval_parameters
+        chat_response = _call_bedrock_converse(provider, payload)
     else:
+        chat_payload = provider.adapter_class.chat_to_model(payload, provider.config)
+        if messages is None:
+            # eval_parameters were filtered out by the RequestPayload serialization;
+            # re-apply them. When messages is not None, they're already in the payload.
+            chat_payload.update(eval_parameters)
         if (provider_name, model) in _MODELS_WITHOUT_OUTPUT_CONFIG:
             chat_payload.pop("output_config", None)
             chat_payload.pop("response_format", None)
@@ -288,7 +297,7 @@ def _call_llm_provider_api(
                 headers=provider.headers | extra_headers,
                 payload=chat_payload,
             )
-    chat_response = provider.adapter_class.model_to_chat(response, provider.config)
+        chat_response = provider.adapter_class.model_to_chat(response, provider.config)
     if len(chat_response.choices) == 0:
         raise MlflowException(
             "Failed to score the provided input as the judge LLM did not return "
@@ -298,6 +307,102 @@ def _call_llm_provider_api(
 
     # NB: Evaluation only handles text content for now.
     return content[0].text if isinstance(content, list) else content
+
+
+def _bedrock_converse_output_config(
+    response_format: Any,
+) -> dict[str, Any] | None:
+    """Map an OpenAI-style ``response_format`` to Converse ``outputConfig``.
+
+    Only ``json_schema`` formats map; a schema-less ``json_object`` format has no
+    Converse equivalent, so it is left to the prompt, as in gateway chat.
+    """
+    if not isinstance(response_format, dict):
+        return None
+    if response_format.get("type") != "json_schema":
+        return None
+    json_schema = response_format.get("json_schema") or {}
+    schema = json_schema.get("schema")
+    if not schema:
+        return None
+    schema_config: dict[str, Any] = {
+        # Converse takes the schema as a JSON string, unlike InvokeModel.
+        "schema": json.dumps(schema),
+        "name": json_schema.get("name") or "response",
+    }
+    if description := json_schema.get("description"):
+        schema_config["description"] = description
+    return {
+        "textFormat": {
+            "type": "json_schema",
+            "structure": {"jsonSchema": schema_config},
+        }
+    }
+
+
+def _is_bedrock_structured_output_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "outputconfig",
+            "output_config",
+            "response_format",
+            "json_schema",
+            "structured output",
+        )
+    )
+
+
+def _send_bedrock_converse(provider: "BaseProvider", kwargs: dict[str, Any]) -> dict[str, Any]:
+    if provider._is_token_auth:
+        kwargs = dict(kwargs)
+        model_id = kwargs.pop("modelId")
+        # Inference profile ARNs contain "/", which has to be escaped in the path.
+        return _send_request(
+            endpoint=(
+                f"{provider._get_token_auth_base_url()}/model/{quote(model_id, safe=':')}/converse"
+            ),
+            headers=provider._get_token_auth_headers(),
+            payload=kwargs,
+        )
+    return provider.get_bedrock_client().converse(**kwargs)
+
+
+def _call_bedrock_converse(provider: "BaseProvider", payload: dict[str, Any]):
+    """Call a Bedrock chat model through Converse with an OpenAI-style payload.
+
+    Reuses the gateway provider's Converse request/response conversion, so
+    ``temperature`` is forwarded as given (the old Anthropic InvokeModel adapter
+    halved it) and ``tool_choice`` is not forwarded, matching gateway chat:
+    some models reject an explicit ``toolChoice``. ``response_format`` is mapped
+    here, in the judge path only, rather than in the shared
+    ``_build_converse_kwargs``.
+    """
+    payload = dict(payload)
+    messages = payload.pop("messages", [])
+    kwargs = provider._build_converse_kwargs(messages, payload)
+    if output_config := _bedrock_converse_output_config(payload.get("response_format")):
+        kwargs["outputConfig"] = output_config
+
+    try:
+        response = _send_bedrock_converse(provider, kwargs)
+    except Exception as e:
+        if "outputConfig" not in kwargs or not _is_bedrock_structured_output_error(e):
+            raise
+        # Not every Bedrock model supports structured outputs, and some schemas
+        # use constructs Converse rejects. Retry once without the schema and let
+        # the prompt steer the model to JSON, instead of failing the judge call.
+        _logger.debug(
+            "Bedrock model %s rejected Converse structured output (%s). "
+            "Retrying without outputConfig.",
+            provider.config.model.name,
+            e,
+        )
+        kwargs.pop("outputConfig")
+        response = _send_bedrock_converse(provider, kwargs)
+
+    return provider._converse_to_chat_response(response)
 
 
 class _MlflowGatewayProvider(OpenAIProvider):

@@ -365,6 +365,8 @@ def is_response_format_error(error_message: str) -> bool:
         or "json_schema" in lower
         or "structured output" in lower
         or "output_config" in lower
+        # Bedrock Converse structured outputs use camelCase ``outputConfig``.
+        or "outputconfig" in lower
     )
 
 
