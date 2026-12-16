@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
@@ -37,6 +38,7 @@ from mlflow.genai.judges.adapters.base_adapter import (
 )
 from mlflow.genai.judges.adapters.utils import (
     ChatCompletionError,
+    is_context_window_error,
     is_response_format_error,
     redact_url,
     send_chat_request,
@@ -55,6 +57,7 @@ from mlflow.genai.utils.gateway_utils import get_gateway_caller_headers
 from mlflow.genai.utils.llm_utils import _lookup_model_cost
 from mlflow.genai.utils.message_utils import pydantic_to_response_format
 from mlflow.metrics.genai.model_utils import (
+    _call_bedrock_converse,
     _call_llm_provider_api,
     _get_provider_instance,
     _parse_model_uri,
@@ -225,11 +228,16 @@ def _parse_response_message(
         Tuple of (ChatMessage, usage_dict) where usage_dict has
         "prompt_tokens" and "completion_tokens" keys.
     """
+    chat_response = provider.adapter_class.model_to_chat(response_data, provider.config)
+    return _parse_chat_response(chat_response)
+
+
+def _parse_chat_response(chat_response: Any) -> tuple["ChatMessage", dict[str, Any]]:
+    """Extract the assistant message and usage from a normalized chat response."""
     # Lazy import: mlflow.types.llm → mlflow.types.schema → numpy, which breaks
     # the skinny client. Must stay inside the function.
     from mlflow.types.llm import ChatMessage
 
-    chat_response = provider.adapter_class.model_to_chat(response_data, provider.config)
     if not chat_response.choices:
         raise MlflowException("Empty choices in chat completions response")
 
@@ -275,6 +283,56 @@ def _parse_response_message(
     )
     setattr(message, _THOUGHT_SIGNATURES_ATTR, thought_signatures)
     return message, usage
+
+
+def _bedrock_error_status_code(exc: Exception) -> int:
+    # botocore ClientError carries the HTTP status in its response metadata;
+    # bearer-token HTTP failures arrive as MlflowException with the status in
+    # the message. Fall back to matching the error name.
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if isinstance(status, int):
+            return status
+    message = str(exc).lower()
+    if "throttl" in message or "too many requests" in message:
+        return 429
+    if "validationexception" in message or "validation error" in message:
+        return 400
+    if "accessdenied" in message or "unauthorized" in message:
+        return 403
+    if "serviceunavailable" in message or "service unavailable" in message:
+        return 503
+    return 500
+
+
+def _invoke_bedrock_converse(
+    provider_instance: "BaseProvider",
+    payload: dict[str, Any],
+    num_retries: int,
+):
+    """Call Bedrock Converse for the judge tool loop, retrying transient errors.
+
+    Bedrock has no HTTP endpoint URL for ``send_chat_request`` (boto3 or a
+    bearer-token POST), so this mirrors its retry behaviour for throttling and
+    transient failures and reports other failures as ``ChatCompletionError``,
+    which the tool loop already handles (context pruning, response-format
+    fallback, error-code mapping).
+    """
+    for attempt in range(1 + num_retries):
+        try:
+            return _call_bedrock_converse(provider_instance, payload)
+        except Exception as e:
+            status_code = _bedrock_error_status_code(e)
+            retryable = status_code in (408, 429, 500, 502, 503, 504)
+            if retryable and attempt < num_retries:
+                time.sleep(min(2**attempt, 30))
+                continue
+            raise ChatCompletionError(
+                status_code=status_code,
+                message=str(e),
+                is_context_window_error=is_context_window_error(str(e)),
+            ) from e
 
 
 # ---------------------------------------------------------------------------
@@ -447,8 +505,9 @@ class GatewayAdapter(BaseJudgeAdapter):
         # from the API response which enables JUDGE_COST tracking.
         # "endpoints" (Databricks model serving) uses score_model_on_payload and
         # does not support the provider-based request/response transformation.
-        # Bedrock calls go through boto3 and have no endpoint URL for the loop, so
-        # judges without a trace use score_model_on_payload as well.
+        # Bedrock judges without a trace keep using score_model_on_payload, which
+        # calls the Converse API directly; the tool loop below also supports
+        # Bedrock Converse for trace-based judges.
         if input_params.model_provider != "endpoints" and not (
             input_params.trace is None
             and normalize_provider_name(input_params.model_provider) == Provider.BEDROCK
@@ -623,15 +682,29 @@ class GatewayAdapter(BaseJudgeAdapter):
         # Each provider's get_endpoint_url() returns the full endpoint path
         # (e.g. OpenAI: .../chat/completions, Anthropic: .../messages).
         provider_instance = _get_provider_instance(provider, model_name, base_url=base_url)
-        endpoint = base_url or provider_instance.get_endpoint_url("llm/v1/chat")
-        # A base_url is sent to as given. If it turns out to be an API base (e.g. ".../v1")
-        # rather than a full endpoint URL, send_chat_request falls back to this URL.
-        fallback_endpoint = (
-            _get_base_url_fallback_endpoint(provider, provider_instance, base_url)
-            if base_url
-            else None
-        )
-        headers = dict(provider_instance.headers or {})
+        # Bedrock judges call the Converse API directly (boto3 or bearer-token
+        # POST); there is no endpoint URL for the HTTP loop. A caller-supplied
+        # base_url keeps the previous HTTP proxy behaviour.
+        is_bedrock = normalize_provider_name(provider) == Provider.BEDROCK and base_url is None
+        if is_bedrock and extra_headers:
+            _logger.warning(
+                "Extra headers are not supported for Bedrock LLMs. "
+                "Ignoring the provided extra headers."
+            )
+        endpoint = None
+        fallback_endpoint = None
+        headers: dict[str, str] = {}
+        if not is_bedrock:
+            endpoint = base_url or provider_instance.get_endpoint_url("llm/v1/chat")
+            # A base_url is sent to as given. If it turns out to be an API base
+            # (e.g. ".../v1") rather than a full endpoint URL, send_chat_request
+            # falls back to this URL.
+            fallback_endpoint = (
+                _get_base_url_fallback_endpoint(provider, provider_instance, base_url)
+                if base_url
+                else None
+            )
+            headers = dict(provider_instance.headers or {})
         # Tag gateway requests so the server can attribute traffic to the judge, or to the
         # built-in feature that runs it
         if provider == "gateway":
@@ -672,23 +745,32 @@ class GatewayAdapter(BaseJudgeAdapter):
                     inference_params=inference_params,
                 )
 
-                # Use the provider adapter to transform the request
-                # (e.g. adds model name, converts tool format for Anthropic)
-                chat_payload = provider_instance.adapter_class.chat_to_model(
-                    payload, provider_instance.config
-                )
-
+                request_id = None
                 try:
-                    response_data = send_chat_request(
-                        endpoint=endpoint,
-                        headers=headers,
-                        payload=chat_payload,
-                        num_retries=num_retries,
-                        fallback_endpoint=fallback_endpoint,
-                        is_chat_response=functools.partial(
-                            _is_chat_response, provider=provider_instance
-                        ),
-                    )
+                    if is_bedrock:
+                        chat_response = _invoke_bedrock_converse(
+                            provider_instance, payload, num_retries
+                        )
+                        message, usage = _parse_chat_response(chat_response)
+                    else:
+                        # Use the provider adapter to transform the request
+                        # (e.g. adds model name, converts tool format for Anthropic)
+                        chat_payload = provider_instance.adapter_class.chat_to_model(
+                            payload, provider_instance.config
+                        )
+                        response_data = send_chat_request(
+                            endpoint=endpoint,
+                            headers=headers,
+                            payload=chat_payload,
+                            num_retries=num_retries,
+                            fallback_endpoint=fallback_endpoint,
+                            is_chat_response=functools.partial(
+                                _is_chat_response, provider=provider_instance
+                            ),
+                        )
+                        request_id = response_data.get("id")
+                        # Use the provider adapter to normalize the response
+                        message, usage = _parse_response_message(response_data, provider_instance)
                 except ChatCompletionError as e:
                     if e.is_context_window_error:
                         pruned = _remove_oldest_tool_call_pair(judge_messages)
@@ -736,9 +818,6 @@ class GatewayAdapter(BaseJudgeAdapter):
 
                     raise MlflowException(message, error_code=error_code) from e
 
-                # Use the provider adapter to normalize the response
-                message, usage = _parse_response_message(response_data, provider_instance)
-
                 if (prompt_tokens := usage.get("prompt_tokens")) is not None:
                     total_prompt_tokens = (total_prompt_tokens or 0) + prompt_tokens
                 if (completion_tokens := usage.get("completion_tokens")) is not None:
@@ -747,7 +826,7 @@ class GatewayAdapter(BaseJudgeAdapter):
                 if not message.tool_calls:
                     return InvokeOutput(
                         response=message.content,
-                        request_id=response_data.get("id"),
+                        request_id=request_id,
                         num_prompt_tokens=total_prompt_tokens,
                         num_completion_tokens=total_completion_tokens,
                     )
