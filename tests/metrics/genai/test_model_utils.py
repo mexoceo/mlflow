@@ -255,41 +255,30 @@ def test_score_model_anthropic(monkeypatch):
     )
 
 
+_BEDROCK_CONVERSE_RESPONSE = {
+    "output": {
+        "message": {
+            "role": "assistant",
+            "content": [{"text": "This is a test!"}],
+        }
+    },
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+}
+
+
 def test_score_model_bedrock(monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "test-session-token")
 
-    resp = {
-        "content": [
-            {
-                "text": "This is a test!",
-                "type": "text",
-            }
-        ],
-        "id": "msg_013Zva2CMHLNnXjNJJKqJ2EF",
-        "model": "claude-3-5-sonnet-20241022",
-        "role": "assistant",
-        "stop_reason": "end_turn",
-        "stop_sequence": None,
-        "type": "message",
-        "usage": {"input_tokens": 2095, "output_tokens": 503},
-    }
-
     mock_bedrock = mock.MagicMock()
+    mock_bedrock.converse.return_value = _BEDROCK_CONVERSE_RESPONSE
     with mock.patch("boto3.Session.client", return_value=mock_bedrock) as mock_session:
-        mock_bedrock.invoke_model.return_value = {
-            "body": mock.MagicMock(read=mock.MagicMock(return_value=json.dumps(resp).encode()))
-        }
-
         response = score_model_on_payload(
             model_uri="bedrock:/anthropic.claude-3-5-sonnet-20241022-v2:0",
             payload="input prompt",
-            eval_parameters={
-                "temperature": 0,
-                "max_tokens": 1000,
-                "anthropic_version": "2023-06-01",
-            },
+            eval_parameters={"temperature": 0.7, "max_tokens": 1000},
         )
 
     assert response == "This is a test!"
@@ -299,18 +288,149 @@ def test_score_model_bedrock(monkeypatch):
         aws_secret_access_key="test-secret-key",
         aws_session_token="test-session-token",
     )
-    mock_bedrock.invoke_model.assert_called_once_with(
-        # Anthropic models in Bedrock does not accept "model" and "stream" key,
-        # and requires "anthropic_version" put within the body not headers.
-        body=json.dumps({
-            "max_tokens": 1000,
-            "temperature": 0,
-            "messages": [{"role": "user", "content": "input prompt"}],
-            "anthropic_version": "2023-06-01",
-        }).encode(),
+    mock_bedrock.invoke_model.assert_not_called()
+    # Temperature is forwarded as given, not halved like the old InvokeModel
+    # Anthropic adapter did.
+    mock_bedrock.converse.assert_called_once_with(
         modelId="anthropic.claude-3-5-sonnet-20241022-v2:0",
-        accept="application/json",
-        contentType="application/json",
+        messages=[{"role": "user", "content": [{"text": "input prompt"}]}],
+        inferenceConfig={"temperature": 0.7, "maxTokens": 1000},
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "us.amazon.nova-pro-v1:0",
+        "us.meta.llama3-3-70b-instruct-v1:0",
+        "mistral.mistral-large-2402-v1:0",
+        "openai.gpt-oss-120b-1:0",
+        "google.gemma-3-4b-it",
+    ],
+)
+def test_score_model_bedrock_converse_model_families(monkeypatch, model_name):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    mock_bedrock = mock.MagicMock()
+    mock_bedrock.converse.return_value = _BEDROCK_CONVERSE_RESPONSE
+    with mock.patch("boto3.Session.client", return_value=mock_bedrock):
+        response = score_model_on_payload(
+            model_uri=f"bedrock:/{model_name}",
+            payload="input prompt",
+            eval_parameters={"temperature": 0, "max_tokens": 1000},
+        )
+
+    assert response == "This is a test!"
+    mock_bedrock.invoke_model.assert_not_called()
+    mock_bedrock.converse.assert_called_once_with(
+        modelId=model_name,
+        messages=[{"role": "user", "content": [{"text": "input prompt"}]}],
+        inferenceConfig={"temperature": 0, "maxTokens": 1000},
+    )
+
+
+def test_call_llm_provider_api_bedrock_converse_system_and_response_format(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string"}},
+        "required": ["result"],
+        "additionalProperties": False,
+    }
+    mock_bedrock = mock.MagicMock()
+    mock_bedrock.converse.return_value = _BEDROCK_CONVERSE_RESPONSE
+    with mock.patch("boto3.Session.client", return_value=mock_bedrock):
+        response = model_utils._call_llm_provider_api(
+            "bedrock",
+            "us.amazon.nova-pro-v1:0",
+            messages=[
+                {"role": "system", "content": "You are a judge."},
+                {"role": "user", "content": "input prompt"},
+            ],
+            eval_parameters={"temperature": 0},
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "JudgeEvaluation", "schema": schema},
+            },
+        )
+
+    assert response == "This is a test!"
+    mock_bedrock.converse.assert_called_once_with(
+        modelId="us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": [{"text": "input prompt"}]}],
+        system=[{"text": "You are a judge."}],
+        inferenceConfig={"temperature": 0},
+        outputConfig={
+            "textFormat": {
+                "type": "json_schema",
+                "structure": {
+                    "jsonSchema": {
+                        "schema": json.dumps(schema),
+                        "name": "JudgeEvaluation",
+                    }
+                },
+            }
+        },
+    )
+
+
+def test_score_model_bedrock_converse_retries_without_output_config(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    mock_bedrock = mock.MagicMock()
+    mock_bedrock.converse.side_effect = [
+        Exception("ValidationException: outputConfig is not supported for this model"),
+        _BEDROCK_CONVERSE_RESPONSE,
+    ]
+    with mock.patch("boto3.Session.client", return_value=mock_bedrock):
+        response = model_utils._call_llm_provider_api(
+            "bedrock",
+            "us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "input prompt"}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "JudgeEvaluation",
+                    "schema": {"type": "object", "additionalProperties": False},
+                },
+            },
+        )
+
+    assert response == "This is a test!"
+    assert mock_bedrock.converse.call_count == 2
+    assert "outputConfig" in mock_bedrock.converse.call_args_list[0].kwargs
+    assert "outputConfig" not in mock_bedrock.converse.call_args_list[1].kwargs
+
+
+def test_score_model_bedrock_converse_with_bearer_token(monkeypatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-token")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+
+    with mock.patch(
+        "mlflow.metrics.genai.model_utils._send_request",
+        return_value=_BEDROCK_CONVERSE_RESPONSE,
+    ) as mock_request:
+        response = score_model_on_payload(
+            model_uri="bedrock:/us.amazon.nova-pro-v1:0",
+            payload="input prompt",
+        )
+
+    assert response == "This is a test!"
+    mock_request.assert_called_once_with(
+        endpoint=(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/us.amazon.nova-pro-v1:0/converse"
+        ),
+        headers={"Authorization": "Bearer test-token"},
+        payload={
+            "messages": [{"role": "user", "content": [{"text": "input prompt"}]}],
+        },
     )
 
 
