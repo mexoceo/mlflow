@@ -745,6 +745,46 @@ def test_single_shot_no_tools():
     mock_send.assert_called_once()
 
 
+def test_bedrock_tool_loop_uses_converse(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+
+    converse_response = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"text": json.dumps({"result": "yes", "rationale": "ok"})}],
+            }
+        },
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+    mock_bedrock = mock.MagicMock()
+    mock_bedrock.converse.return_value = converse_response
+
+    with mock.patch("boto3.Session.client", return_value=mock_bedrock):
+        output = GatewayAdapter()._invoke_and_handle_tools(
+            provider="bedrock",
+            model_name="us.amazon.nova-pro-v1:0",
+            messages=[ChatMessage(role="user", content="test")],
+            trace=None,
+            num_retries=3,
+        )
+
+    assert json.loads(output.response) == {"result": "yes", "rationale": "ok"}
+    assert output.num_prompt_tokens == 10
+    assert output.num_completion_tokens == 5
+    mock_bedrock.invoke_model.assert_not_called()
+    converse_kwargs = mock_bedrock.converse.call_args.kwargs
+    assert converse_kwargs["modelId"] == "us.amazon.nova-pro-v1:0"
+    assert converse_kwargs["messages"] == [{"role": "user", "content": [{"text": "test"}]}]
+    # The judge response_format is mapped to Converse outputConfig, and
+    # tool_choice is not forwarded.
+    assert converse_kwargs["outputConfig"]["textFormat"]["type"] == "json_schema"
+    assert "toolConfig" not in converse_kwargs
+
+
 def test_tool_calling_loop(mock_trace):
     tool_call_response = _chat_response(
         None,
